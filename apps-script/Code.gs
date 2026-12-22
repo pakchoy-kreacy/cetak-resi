@@ -313,7 +313,8 @@ function login_(data) {
     throw new Error('Password masih bawaan. Ganti dulu di sheet Users.');
   }
   cache.remove(failKey);
-  return { token: createSession_(role), name: role === 'admin' ? creds.ownerName : creds.kasirName };
+  // Data ikut dikirim supaya login cukup satu kali bolak-balik
+  return { token: createSession_(role), name: role === 'admin' ? creds.ownerName : creds.kasirName, data: getAllData() };
 }
 
 function authVersion_() {
@@ -677,7 +678,8 @@ function saveProduct(product) {
           String(product.category),
           basePrice,
           baseHpp,
-          Number(product.stock) || 0,
+          // stock tidak dikirim = tidak diubah, pakai angka di sheet
+          product.stock === undefined ? sheet.getRange(targetRow, 6).getValue() : (Number(product.stock) || 0),
           String(product.color || 'bg-teal-600'),
           imageVal,
           recipeStr || existingRecipe,
@@ -792,6 +794,12 @@ function updateProductHpp(productId, hppPayload, recipeObj) {
   }
 }
 
+function idExists_(sheet, id) {
+  const lastRow = sheet.getLastRow();
+  return Boolean(id) && lastRow > 1 &&
+    sheet.getRange(2, 1, lastRow - 1, 1).getValues().flat().map(String).indexOf(String(id)) > -1;
+}
+
 /**
  * Simpan Transaksi Baru & Otomatis Kurangi Stok Produk
  */
@@ -805,6 +813,8 @@ function saveTransaction(trx) {
 
     // Pastikan kolom Status, Alasan_Batal, Keterangan_Diskon, Nama_Pelanggan & Lokasi_Duduk tersedia
     ensureTransactionStatusColumns_(trxSheet);
+
+    if (idExists_(trxSheet, trx.id)) return { status: 'saved', id: trx.id };
 
     const normalizedItems = normalizeTransactionItems_(trx.items || []);
 
@@ -970,6 +980,10 @@ function updateTransaction(updatedTrx) {
     let oldItems = [];
     try { oldItems = JSON.parse(oldItemsJson); } catch (e) { oldItems = []; }
 
+    if (String(trxSheet.getRange(targetRow, 11).getValue()) === 'cancelled' && updatedTrx.status !== 'cancelled') {
+      throw new Error('Transaksi ini sudah dibatalkan. Sinkronkan data dulu.');
+    }
+
     const newItems = normalizeTransactionItems_(updatedTrx.items || []);
 
     // Sesuaikan stok di sheet Produk (kembalikan stok lama, lalu kurangi stok baru)
@@ -1063,6 +1077,7 @@ function addExpense(exp) {
       sheet = ss.insertSheet(SHEETS.PENGELUARAN);
       sheet.getRange(1, 1, 1, 5).setValues([['ID', 'Tanggal', 'Keterangan', 'Kategori', 'Nominal']]);
     }
+    if (idExists_(sheet, exp.id)) return { status: 'created', id: exp.id };
     const nextRow = sheet.getLastRow() + 1;
     sheet.getRange(nextRow, 1, 1, 4).setNumberFormat('@');
     sheet.getRange(nextRow, 1, 1, 5).setValues([[
@@ -1114,6 +1129,7 @@ function addCashModal(mc) {
   try {
     const ss = getSpreadsheet();
     const sheet = ensureCashModalSheet_(ss);
+    if (idExists_(sheet, mc.id)) return { status: 'created', id: mc.id };
     const nextRow = sheet.getLastRow() + 1;
     sheet.getRange(nextRow, 1, 1, 4).setNumberFormat('@');
     sheet.getRange(nextRow, 1, 1, 5).setValues([[

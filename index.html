@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KopiKita - POS & Cafe Management</title>
     <script src="https://cdn.tailwindcss.com"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" rel="stylesheet">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
     <script>
@@ -2069,19 +2069,63 @@
         let sessionToken = null;
         let writeQueue = Promise.resolve();
 
+        const PENDING_KEY = 'kopikita_pending_v1';
+        let pending = [];
+        try { pending = JSON.parse(localStorage.getItem(PENDING_KEY)) || []; } catch (e) { pending = []; }
+
+        function savePending() {
+            try {
+                // Password tidak ikut disimpan di browser
+                localStorage.setItem(PENDING_KEY, JSON.stringify(pending.filter(j => j.action !== 'savePortalCredentials')));
+            } catch (e) {
+                // Abaikan jika localStorage dibatasi
+            }
+        }
+
         async function api(action, data) {
-            // Body string dikirim sebagai text/plain, jadi tidak memicu preflight CORS
-            const res = await fetch(API_URL, {
-                method: 'POST',
-                body: JSON.stringify({ action, data, token: sessionToken })
-            });
-            const json = await res.json();
+            let json;
+            try {
+                // Body string dikirim sebagai text/plain, jadi tidak memicu preflight CORS
+                const res = await fetch(API_URL, {
+                    method: 'POST',
+                    body: JSON.stringify({ action, data, token: sessionToken })
+                });
+                json = await res.json();
+            } catch (e) {
+                throw Object.assign(new Error('Koneksi ke server gagal.'), { retry: true });
+            }
             if (!json.success) {
-                if (json.code === 'AUTH' && state.currentUser) handleLogout();
-                throw new Error(json.error);
+                const auth = json.code === 'AUTH';
+                if (auth && state.currentUser) handleLogout();
+                throw Object.assign(new Error(json.error), { retry: auth || /lock/i.test(json.error) });
             }
             return json.result;
         }
+
+        // Kirim antrean satu per satu. Yang gagal karena koneksi tetap disimpan dan dicoba lagi.
+        function flushPending() {
+            writeQueue = writeQueue.then(async () => {
+                while (pending.length && sessionToken) {
+                    updateSyncBadge('syncing');
+                    const job = pending[0];
+                    try {
+                        const result = await api(job.action, job.data);
+                        if (result && result.token) sessionToken = result.token;
+                        updateSyncBadge('connected');
+                    } catch (err) {
+                        updateSyncBadge('error');
+                        showToast('Gagal menyimpan ke Google Sheets: ' + err.message, 'error');
+                        if (err.retry) return;
+                    }
+                    pending.shift();
+                    savePending();
+                }
+            });
+            return writeQueue;
+        }
+
+        window.addEventListener('online', flushPending);
+        setInterval(() => { if (pending.length) flushPending(); }, 30000);
 
         function gasCall(action, ...args) {
             if (!isOnline()) return;
@@ -2091,18 +2135,54 @@
             if (action === 'cancelTransaction') data = { id: a, reason: b };
             if (action === 'updateProductHpp') data = { id: a, hppPayload: b, recipe: c };
 
-            updateSyncBadge('syncing');
-            // Antrean menjaga urutan simpan (mis. transaksi baru lalu diedit)
-            writeQueue = writeQueue
-                .then(() => api(action, data))
-                .then((result) => {
-                    if (result && result.token) sessionToken = result.token;
-                    updateSyncBadge('connected');
-                })
-                .catch((err) => {
-                    updateSyncBadge('error');
-                    showToast('Gagal menyimpan ke Google Sheets: ' + err.message, 'error');
-                });
+            pending.push({ action, data: JSON.parse(JSON.stringify(data)) });
+            savePending();
+            flushPending();
+        }
+
+        function applyData(data) {
+            if (Array.isArray(data.products)) {
+                state.products = data.products.map(normalizeProduct);
+            }
+            if (Array.isArray(data.transactions)) {
+                state.transactions = data.transactions.map(t => ({
+                    ...t,
+                    date: new Date(t.date)
+                }));
+            }
+            if (Array.isArray(data.expenses)) {
+                state.expenses = data.expenses;
+            }
+            if (Array.isArray(data.cashModals)) {
+                state.cashModals = data.cashModals;
+            }
+            if (data.settings) {
+                if (data.settings.shopName) state.shopName = data.settings.shopName;
+                state.shopLogo = data.settings.shopLogo || null;
+                if (data.settings.shopAddress !== undefined) state.shopAddress = data.settings.shopAddress;
+                if (data.settings.shopPhone !== undefined) state.shopPhone = data.settings.shopPhone;
+                if (data.settings.productCategories) {
+                    try {
+                        const parsedCats = JSON.parse(data.settings.productCategories);
+                        if (Array.isArray(parsedCats) && parsedCats.length > 0) {
+                            state.categories = [...new Set(parsedCats.map(c => String(c || '').trim()).filter(Boolean))];
+                            saveLocalCategories();
+                        }
+                    } catch (e) {
+                        // Gunakan kategori default jika gagal parsing
+                    }
+                }
+                syncMissingCategoriesFromProducts();
+                updateBrandingUI();
+            }
+            if (data.portalAuth) {
+                state.portalAuth = { ...state.portalAuth, ...data.portalAuth };
+                saveLocalPortalAuth();
+            }
+
+            if (state.currentUser) {
+                navigate(state.activeView || (state.currentUser.role === 'admin' ? 'dashboard' : 'pos'));
+            }
         }
 
         function syncFromDatabase(showNotif = false) {
@@ -2119,8 +2199,12 @@
                 overlay.classList.add('flex');
             }
 
-            writeQueue
-                .then(() => api('getAllData'))
+            flushPending()
+                .then(() => {
+                    // Jangan timpa data lokal selama masih ada yang belum terkirim
+                    if (pending.length) throw new Error('Masih ada data yang belum terkirim.');
+                    return api('getAllData');
+                })
                 .then((data) => {
                     if (overlay) {
                         overlay.classList.add('hidden');
@@ -2129,48 +2213,7 @@
                     updateSyncBadge('connected');
                     if (!data) return;
 
-                    if (Array.isArray(data.products) && data.products.length > 0) {
-                        state.products = data.products.map(normalizeProduct);
-                    }
-                    if (Array.isArray(data.transactions)) {
-                        state.transactions = data.transactions.map(t => ({
-                            ...t,
-                            date: new Date(t.date)
-                        }));
-                    }
-                    if (Array.isArray(data.expenses)) {
-                        state.expenses = data.expenses;
-                    }
-                    if (Array.isArray(data.cashModals)) {
-                        state.cashModals = data.cashModals;
-                    }
-                    if (data.settings) {
-                        if (data.settings.shopName) state.shopName = data.settings.shopName;
-                        state.shopLogo = data.settings.shopLogo || null;
-                        if (data.settings.shopAddress !== undefined) state.shopAddress = data.settings.shopAddress;
-                        if (data.settings.shopPhone !== undefined) state.shopPhone = data.settings.shopPhone;
-                        if (data.settings.productCategories) {
-                            try {
-                                const parsedCats = JSON.parse(data.settings.productCategories);
-                                if (Array.isArray(parsedCats) && parsedCats.length > 0) {
-                                    state.categories = [...new Set(parsedCats.map(c => String(c || '').trim()).filter(Boolean))];
-                                    saveLocalCategories();
-                                }
-                            } catch (e) {
-                                // Gunakan kategori default jika gagal parsing
-                            }
-                        }
-                        syncMissingCategoriesFromProducts();
-                        updateBrandingUI();
-                    }
-                    if (data.portalAuth) {
-                        state.portalAuth = { ...state.portalAuth, ...data.portalAuth };
-                        saveLocalPortalAuth();
-                    }
-
-                    if (state.currentUser) {
-                        navigate(state.activeView || (state.currentUser.role === 'admin' ? 'dashboard' : 'pos'));
-                    }
+                    applyData(data);
                     if (showNotif) showToast('Data berhasil disinkronkan dari Google Sheets!', 'success');
                 })
                 .catch((err) => {
@@ -2311,17 +2354,29 @@
             const entered = (pwdInput?.value || '').trim();
 
             if (isOnline()) {
+                const btnText = document.getElementById('portal-submit-text');
+                const btn = btnText?.closest('button');
+                if (btn?.disabled) return;
+                const label = btnText?.textContent;
+                if (btn) btn.disabled = true;
+                if (btnText) btnText.textContent = 'Memuat...';
                 try {
                     const session = await api('login', { role, password: entered });
                     sessionToken = session.token;
                     if (errEl) errEl.classList.add('hidden');
                     if (pwdInput) pwdInput.value = '';
+                    const fresh = session.data && !pending.length;
+                    if (fresh) applyData(session.data);
                     login({ username: session.name, role });
                     showToast(`Selamat datang, ${session.name}!`, 'success');
-                    syncFromDatabase(true);
+                    if (fresh) updateSyncBadge('connected');
+                    else syncFromDatabase(true);
                 } catch (err) {
                     showToast(err.message, 'error');
                     if (errEl) errEl.classList.remove('hidden');
+                } finally {
+                    if (btn) btn.disabled = false;
+                    if (btnText) btnText.textContent = label;
                 }
                 return;
             }
@@ -3169,7 +3224,7 @@
 
             const now = new Date();
             const pad = (n) => String(n).padStart(2, '0');
-            const trxId = `TRX-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
+            const trxId = `TRX-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
 
             const serializedItems = state.cart.map(item => ({
                 product: {
@@ -3374,9 +3429,10 @@
             }
 
             // Mode 2: Transaksi Baru Langsung dari Keranjang POS
+            if (state.cart.length === 0) return;
             const now = new Date();
             const pad = (n) => String(n).padStart(2, '0');
-            const trxId = `TRX-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
+            const trxId = `TRX-${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}-${String(Math.floor(Math.random() * 1000)).padStart(3, '0')}`;
 
             const serializedItems = state.cart.map(item => ({
                 product: {
@@ -4160,9 +4216,11 @@
             }
 
             let savedProduct;
+            let stockUnchanged = false;
             if (editId) {
                 const idx = state.products.findIndex(p => p.id === editId);
                 if (idx > -1) {
+                    stockUnchanged = stock === state.products[idx].stock;
                     savedProduct = normalizeProduct({
                         ...state.products[idx],
                         name,
@@ -4181,11 +4239,7 @@
                     showToast('Produk berhasil diperbarui!', 'success');
                 }
             } else {
-                const existingNums = state.products
-                    .map(p => parseInt(String(p.id).replace(/\D/g, ''), 10))
-                    .filter(n => !isNaN(n));
-                const nextNum = existingNums.length > 0 ? Math.max(...existingNums) + 1 : 1;
-                const newId = 'P' + String(nextNum).padStart(2, '0');
+                const newId = 'P' + Date.now();
                 const colors = ['bg-stone-700', 'bg-amber-600', 'bg-emerald-500', 'bg-purple-500', 'bg-amber-400', 'bg-orange-400', 'bg-teal-600', 'bg-blue-500'];
 
                 savedProduct = normalizeProduct({
@@ -4208,7 +4262,7 @@
             }
 
             if (savedProduct) {
-                gasCall('saveProduct', savedProduct);
+                gasCall('saveProduct', stockUnchanged ? { ...savedProduct, stock: undefined } : savedProduct);
                 if (state.productCategoryFilter !== 'Semua') {
                     state.productCategoryFilter = savedProduct.category;
                 }
@@ -4435,7 +4489,7 @@
                 if (p.category === catName) {
                     p.category = fallbackCategory;
                     movedCount++;
-                    gasCall('saveProduct', normalizeProduct(p));
+                    gasCall('saveProduct', { ...normalizeProduct(p), stock: undefined });
                 }
             });
 
@@ -6151,6 +6205,13 @@
 
         // --- INIT ---
         function initApp() {
+            // Mode online: jangan tampilkan data contoh
+            if (isOnline()) {
+                state.products = [];
+                state.transactions = [];
+                state.expenses = [];
+                state.cashModals = [];
+            }
             loadLocalPortalAuth();
             loadLocalCategories();
             initReceiptPaperSize();
