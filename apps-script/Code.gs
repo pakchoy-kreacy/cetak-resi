@@ -269,6 +269,7 @@ function doPost(e) {
     let result;
     switch (action) {
       case 'getAllData': result = getAllData(); break;
+      case 'getRev': result = rev_(); break;
       case 'saveProduct': result = saveProduct(data); break;
       case 'deleteProduct': result = deleteProduct(data.id); break;
       case 'updateProductHpp': result = updateProductHpp(data.id, data.hppPayload, data.recipe); break;
@@ -288,6 +289,11 @@ function doPost(e) {
         break;
       default:
         throw new Error('Action tidak dikenal: ' + action);
+    }
+
+    // Tandai ada perubahan supaya perangkat lain tahu harus sinkron
+    if (action !== 'getAllData' && action !== 'getRev') {
+      PropertiesService.getScriptProperties().setProperty('DATA_REV', Utilities.getUuid());
     }
 
     return jsonResponse_({ success: true, result: result });
@@ -314,7 +320,11 @@ function login_(data) {
   }
   cache.remove(failKey);
   // Data ikut dikirim supaya login cukup satu kali bolak-balik
-  return { token: createSession_(role), name: role === 'admin' ? creds.ownerName : creds.kasirName, data: getAllData() };
+  return { token: createSession_(role), name: role === 'admin' ? creds.ownerName : creds.kasirName, data: getAllData(60) };
+}
+
+function rev_() {
+  return PropertiesService.getScriptProperties().getProperty('DATA_REV') || '0';
 }
 
 function authVersion_() {
@@ -358,11 +368,20 @@ function jsonResponse_(obj) {
 /**
  * Ambil seluruh data dari Google Sheets sekaligus (untuk inisialisasi aplikasi)
  */
-function getAllData() {
+// days diisi = hanya transaksi sekian hari terakhir + yang belum dibayar
+function getAllData(days) {
   const ss = getSpreadsheet();
+  const rev = rev_();
+  let transactions = getTransactions_(ss);
+  if (days) {
+    const since = Date.now() - days * 86400000;
+    transactions = transactions.filter(t => t.status === 'unpaid' || new Date(t.paidAt || t.date).getTime() >= since);
+  }
   return {
+    rev: rev,
+    partial: Boolean(days),
     products: getProducts_(ss),
-    transactions: getTransactions_(ss),
+    transactions: transactions,
     expenses: getExpenses_(ss),
     cashModals: getCashModals_(ss),
     settings: getSettings_(ss),
@@ -469,7 +488,8 @@ function getTransactions_(ss) {
       cancelReason: r[11] ? String(r[11]) : '',
       discountLabel: r[12] ? String(r[12]) : '',
       customerName: r[13] ? String(r[13]) : '',
-      seatLocation: r[14] ? String(r[14]) : ''
+      seatLocation: r[14] ? String(r[14]) : '',
+      paidAt: r[15] instanceof Date ? r[15].toISOString() : String(r[15] || '')
     };
   });
 }
@@ -821,8 +841,8 @@ function saveTransaction(trx) {
     // 1. Catat transaksi ke sheet Transaksi (jaga format Plain Text pada Nama_Pelanggan & Lokasi_Duduk)
     const nextTrxRow = trxSheet.getLastRow() + 1;
     trxSheet.getRange(nextTrxRow, 1, 1, 4).setNumberFormat('@');
-    trxSheet.getRange(nextTrxRow, 11, 1, 5).setNumberFormat('@');
-    trxSheet.getRange(nextTrxRow, 1, 1, 15).setValues([[
+    trxSheet.getRange(nextTrxRow, 11, 1, 6).setNumberFormat('@');
+    trxSheet.getRange(nextTrxRow, 1, 1, 16).setValues([[
       String(trx.id),
       trx.date || new Date().toISOString(),
       String(trx.cashier || 'Owner'),
@@ -837,7 +857,8 @@ function saveTransaction(trx) {
       String(trx.cancelReason || ''),
       String(trx.discountLabel || ''),
       String(trx.customerName || ''),
-      String(trx.seatLocation || '')
+      String(trx.seatLocation || ''),
+      String(trx.status || 'completed') === 'completed' ? String(trx.paidAt || trx.date || new Date().toISOString()) : ''
     ]]);
     trxSheet.getRange(nextTrxRow, 5, 1, 3).setNumberFormat('#,##0');
     trxSheet.getRange(nextTrxRow, 9, 1, 2).setNumberFormat('#,##0');
@@ -881,7 +902,8 @@ function ensureTransactionStatusColumns_(trxSheet) {
     { col: 12, header: 'Alasan_Batal', width: 220 },
     { col: 13, header: 'Keterangan_Diskon', width: 150 },
     { col: 14, header: 'Nama_Pelanggan', width: 160 },
-    { col: 15, header: 'Lokasi_Duduk', width: 150 }
+    { col: 15, header: 'Lokasi_Duduk', width: 150 },
+    { col: 16, header: 'Tanggal_Bayar', width: 170 }
   ];
   extraCols.forEach(item => {
     const cell = trxSheet.getRange(1, item.col);
@@ -1038,6 +1060,14 @@ function updateTransaction(updatedTrx) {
     const nextSeatLocation = updatedTrx.seatLocation !== undefined
       ? String(updatedTrx.seatLocation || '')
       : existingSeatLocation;
+
+    // Tanggal uang diterima: dicatat saat bon dilunasi
+    const oldStatus = String(trxSheet.getRange(targetRow, 11).getValue());
+    const oldPaidAt = String(trxSheet.getRange(targetRow, 16).getValue() || '');
+    const paidAt = String(updatedTrx.status || 'completed') !== 'completed'
+      ? ''
+      : (oldPaidAt || String(updatedTrx.paidAt || (oldStatus === 'unpaid' ? new Date().toISOString() : '')));
+    trxSheet.getRange(targetRow, 16).setNumberFormat('@').setValue(paidAt);
 
     trxSheet.getRange(targetRow, 11, 1, 5).setNumberFormat('@');
     trxSheet.getRange(targetRow, 4, 1, 12).setValues([[

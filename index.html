@@ -2017,6 +2017,9 @@
                 .replace(/'/g, '&#39;');
         };
 
+        // Untuk teks di dalam onclick="fn('...')"
+        const jsStr = (str) => escapeHtml(String(str ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"));
+
         // --- TOAST & SYNC UTILITIES ---
         function showToast(message, type = 'info') {
             const container = document.getElementById('toast-container');
@@ -2067,6 +2070,26 @@
         }
 
         let sessionToken = null;
+        const SESSION_KEY = 'kopikita_session_v1';
+
+        // sessionStorage: bertahan saat refresh, hilang saat tab ditutup
+        function saveSession(user) {
+            try {
+                if (user) sessionStorage.setItem(SESSION_KEY, JSON.stringify({ token: sessionToken, user }));
+                else sessionStorage.removeItem(SESSION_KEY);
+            } catch (e) {
+                // Abaikan jika sessionStorage dibatasi
+            }
+        }
+
+        function restoreSession() {
+            let saved = null;
+            try { saved = JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch (e) { saved = null; }
+            if (!saved?.token || !saved.user) return;
+            sessionToken = saved.token;
+            login(saved.user);
+            syncFromDatabase(true);
+        }
         let writeQueue = Promise.resolve();
 
         const PENDING_KEY = 'kopikita_pending_v1';
@@ -2110,7 +2133,10 @@
                     const job = pending[0];
                     try {
                         const result = await api(job.action, job.data);
-                        if (result && result.token) sessionToken = result.token;
+                        if (result && result.token) {
+                            sessionToken = result.token;
+                            saveSession(state.currentUser);
+                        }
                         updateSyncBadge('connected');
                     } catch (err) {
                         updateSyncBadge('error');
@@ -2135,12 +2161,24 @@
             if (action === 'cancelTransaction') data = { id: a, reason: b };
             if (action === 'updateProductHpp') data = { id: a, hppPayload: b, recipe: c };
 
+            writeCount++;
             pending.push({ action, data: JSON.parse(JSON.stringify(data)) });
             savePending();
             flushPending();
         }
 
-        function applyData(data) {
+        const safeImage = (src) => /^(data:image\/[\w.+-]+;base64,[A-Za-z0-9+\/=]+|https:\/\/[^\s"'()<>]+)$/.test(src || '') ? src : null;
+
+        function applyData(data, silent) {
+            if (Array.isArray(data.products)) {
+                data.products.forEach(p => {
+                    p.image = safeImage(p.image);
+                    if (!/^bg-[a-z0-9-]+$/.test(p.color || '')) p.color = 'bg-teal-600';
+                });
+            }
+            if (data.settings) data.settings.shopLogo = safeImage(data.settings.shopLogo) || '';
+            if (data.rev && !data.partial) lastRev = data.rev;
+
             if (Array.isArray(data.products)) {
                 state.products = data.products.map(normalizeProduct);
             }
@@ -2180,10 +2218,36 @@
                 saveLocalPortalAuth();
             }
 
-            if (state.currentUser) {
+            if (state.currentUser && !(silent && ['settings', 'hpp'].includes(state.activeView))) {
                 navigate(state.activeView || (state.currentUser.role === 'admin' ? 'dashboard' : 'pos'));
             }
         }
+
+        let lastRev = null;
+        let writeCount = 0;
+
+        // Jangan ganggu kasir yang sedang mengetik atau membuka modal
+        function isBusy() {
+            return Boolean(document.querySelector('.fixed[id$="-modal"]:not(.hidden)'))
+                || Boolean(document.activeElement?.matches('input, textarea, select'));
+        }
+
+        async function autoSync() {
+            if (!isOnline() || !sessionToken || document.hidden || pending.length || isBusy()) return;
+            try {
+                if (await api('getRev') === lastRev) return;
+                const before = writeCount;
+                const data = await api('getAllData');
+                if (before !== writeCount || pending.length || isBusy() || !state.currentUser) return;
+                applyData(data, true);
+                updateSyncBadge('connected');
+            } catch (e) {
+                updateSyncBadge('error');
+            }
+        }
+
+        setInterval(autoSync, 30000);
+        document.addEventListener('visibilitychange', autoSync);
 
         function syncFromDatabase(showNotif = false) {
             if (!isOnline() || !sessionToken) {
@@ -2203,7 +2267,8 @@
                 .then(() => {
                     // Jangan timpa data lokal selama masih ada yang belum terkirim
                     if (pending.length) throw new Error('Masih ada data yang belum terkirim.');
-                    return api('getAllData');
+                    const before = writeCount;
+                    return api('getAllData').then((data) => (before === writeCount ? data : null));
                 })
                 .then((data) => {
                     if (overlay) {
@@ -2368,9 +2433,12 @@
                     const fresh = session.data && !pending.length;
                     if (fresh) applyData(session.data);
                     login({ username: session.name, role });
+                    saveSession(state.currentUser);
                     showToast(`Selamat datang, ${session.name}!`, 'success');
                     if (fresh) updateSyncBadge('connected');
-                    else syncFromDatabase(true);
+                    // Riwayat lama menyusul di belakang layar
+                    if (!fresh) syncFromDatabase(true);
+                    else if (session.data.partial) syncFromDatabase(false);
                 } catch (err) {
                     showToast(err.message, 'error');
                     if (errEl) errEl.classList.remove('hidden');
@@ -2429,6 +2497,7 @@
         function handleLogout() {
             state.currentUser = null;
             sessionToken = null;
+            saveSession(null);
             toggleMobileSidebar(false);
             const portal = document.getElementById('security-portal');
             const appShell = document.getElementById('app-shell');
@@ -2872,7 +2941,7 @@
                     state.activeCategory = 'Semua';
                 }
                 catContainer.innerHTML = cats.map(cat => `
-                    <button type="button" onclick="setPOSCategory('${escapeHtml(cat)}')" class="px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${state.activeCategory === cat ? 'bg-sidebar text-white shadow-xs' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}">
+                    <button type="button" onclick="setPOSCategory('${jsStr(cat)}')" class="px-3.5 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition ${state.activeCategory === cat ? 'bg-sidebar text-white shadow-xs' : 'bg-gray-100 text-gray-600 hover:bg-gray-200'}">
                         ${escapeHtml(cat)}
                     </button>
                 `).join('');
@@ -2916,16 +2985,16 @@
                     return `
                     <div class="bg-white rounded-2xl shadow-xs border border-gray-100 p-3 hover:shadow-md hover:border-accent-teal/50 transition-all relative flex flex-col justify-between ${p.stock <= 0 ? 'opacity-60' : ''}">
                         ${stockBadge}
-                        <div onclick="addToCart('${escapeHtml(p.id)}', 'Ice')" class="cursor-pointer">
+                        <div onclick="addToCart('${jsStr(p.id)}', 'Ice')" class="cursor-pointer">
                             ${imgBlock}
                             <div class="font-bold text-gray-800 text-xs sm:text-sm leading-tight mb-2 truncate">${escapeHtml(p.name)}</div>
                         </div>
                         <div class="grid grid-cols-2 gap-1.5 mt-auto">
-                            <button type="button" onclick="addToCart('${escapeHtml(p.id)}', 'Hot')" class="py-1.5 px-1.5 rounded-xl bg-orange-50 hover:bg-orange-500 text-orange-700 hover:text-white border border-orange-200 transition text-left">
+                            <button type="button" onclick="addToCart('${jsStr(p.id)}', 'Hot')" class="py-1.5 px-1.5 rounded-xl bg-orange-50 hover:bg-orange-500 text-orange-700 hover:text-white border border-orange-200 transition text-left">
                                 <div class="text-[9px] font-extrabold flex items-center gap-1"><i class="fas fa-fire"></i> HOT</div>
                                 <div class="text-[11px] font-extrabold truncate">${formatCurrency(p.priceHot)}</div>
                             </button>
-                            <button type="button" onclick="addToCart('${escapeHtml(p.id)}', 'Ice')" class="py-1.5 px-1.5 rounded-xl bg-sky-50 hover:bg-sky-500 text-sky-700 hover:text-white border border-sky-200 transition text-left">
+                            <button type="button" onclick="addToCart('${jsStr(p.id)}', 'Ice')" class="py-1.5 px-1.5 rounded-xl bg-sky-50 hover:bg-sky-500 text-sky-700 hover:text-white border border-sky-200 transition text-left">
                                 <div class="text-[9px] font-extrabold flex items-center gap-1"><i class="fas fa-snowflake"></i> ICE</div>
                                 <div class="text-[11px] font-extrabold truncate">${formatCurrency(p.priceIce)}</div>
                             </button>
@@ -2934,7 +3003,7 @@
                 }
 
                 return `
-                <div onclick="addToCart('${escapeHtml(p.id)}')" class="bg-white rounded-2xl shadow-xs border border-gray-100 p-3.5 cursor-pointer hover:shadow-md hover:border-accent-teal/50 transition-all transform hover:-translate-y-0.5 relative group overflow-hidden ${p.stock <= 0 ? 'opacity-60' : ''}">
+                <div onclick="addToCart('${jsStr(p.id)}')" class="bg-white rounded-2xl shadow-xs border border-gray-100 p-3.5 cursor-pointer hover:shadow-md hover:border-accent-teal/50 transition-all transform hover:-translate-y-0.5 relative group overflow-hidden ${p.stock <= 0 ? 'opacity-60' : ''}">
                     ${stockBadge}
                     ${imgBlock}
                     <div class="font-bold text-gray-800 text-xs sm:text-sm leading-tight mb-1 truncate">${escapeHtml(p.name)}</div>
@@ -3412,6 +3481,7 @@
                 if (!trx) return;
 
                 trx.status = 'completed';
+                trx.paidAt = new Date().toISOString();
                 trx.method = state.paymentMethod;
                 trx.cash = state.paymentMethod === 'Cash' ? cash : targetTotal;
                 trx.change = change;
@@ -3461,6 +3531,7 @@
                 method: state.paymentMethod,
                 cash: state.paymentMethod === 'Cash' ? cash : state.cartTotal,
                 change: change,
+                paidAt: now.toISOString(),
                 status: 'completed',
                 cancelReason: ''
             };
@@ -4393,7 +4464,7 @@
                 const isActive = state.productCategoryFilter === cat;
                 const displayName = cat === 'Semua' ? 'Semua Kategori' : cat;
                 return `
-                    <button type="button" onclick="selectProductCategoryFromDropdown('${escapeHtml(cat)}')" class="w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between transition ${isActive ? 'bg-teal-50 text-sidebar border border-teal-200' : 'text-gray-700 hover:bg-gray-50 border border-transparent'}">
+                    <button type="button" onclick="selectProductCategoryFromDropdown('${jsStr(cat)}')" class="w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between transition ${isActive ? 'bg-teal-50 text-sidebar border border-teal-200' : 'text-gray-700 hover:bg-gray-50 border border-transparent'}">
                         <span class="flex items-center gap-2 truncate">
                             <i class="fas ${getCategoryIconClass(cat)} text-[11px] ${isActive ? 'text-accent-teal' : 'text-gray-400'}"></i>
                             <span class="truncate">${escapeHtml(displayName)}</span>
@@ -4429,7 +4500,7 @@
                 const isActive = state.productCategoryFilter === cat;
                 return `
                     <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border transition ${isActive ? 'bg-teal-50/70 border-accent-teal/60' : 'bg-gray-50/70 border-gray-100 hover:bg-gray-100/70'}">
-                        <button type="button" onclick="setProductCategoryFilter('${escapeHtml(cat)}')" class="flex-1 min-w-0 flex items-center gap-2 text-left">
+                        <button type="button" onclick="setProductCategoryFilter('${jsStr(cat)}')" class="flex-1 min-w-0 flex items-center gap-2 text-left">
                             <span class="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${isActive ? 'bg-sidebar text-white' : 'bg-white text-gray-500 border border-gray-200'}">
                                 <i class="fas ${getCategoryIconClass(cat)} text-[10px]"></i>
                             </span>
@@ -4438,7 +4509,7 @@
                                 <div class="text-[10px] text-gray-400 font-medium">${prodCount} produk</div>
                             </div>
                         </button>
-                        <button type="button" onclick="deleteMasterCategory('${escapeHtml(cat)}')" class="w-7 h-7 rounded-lg bg-white hover:bg-red-500 text-red-500 hover:text-white border border-red-100 flex items-center justify-center transition shrink-0" title="Hapus kategori ${escapeHtml(cat)}">
+                        <button type="button" onclick="deleteMasterCategory('${jsStr(cat)}')" class="w-7 h-7 rounded-lg bg-white hover:bg-red-500 text-red-500 hover:text-white border border-red-100 flex items-center justify-center transition shrink-0" title="Hapus kategori ${escapeHtml(cat)}">
                             <i class="fas fa-trash-alt text-[10px]"></i>
                         </button>
                     </div>`;
@@ -4639,9 +4710,9 @@
                     </td>
                     <td class="py-3 px-4 text-center">
                         <div class="inline-flex items-center gap-1.5">
-                            ${isOwner ? `<button onclick="openHppForProduct('${escapeHtml(p.id)}', 'hot')" class="w-8 h-8 rounded-lg bg-teal-50 text-sidebar hover:bg-sidebar hover:text-white transition" title="Atur HPP &amp; Harga dari Kalkulator HPP"><i class="fas fa-calculator text-xs"></i></button>` : ''}
-                            <button onclick="openProductModal('${escapeHtml(p.id)}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition" title="Edit Produk"><i class="fas fa-pen text-xs"></i></button>
-                            <button onclick="deleteProductItem('${escapeHtml(p.id)}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-500 hover:bg-red-500 hover:text-white transition" title="Hapus Produk"><i class="fas fa-trash-alt text-xs"></i></button>
+                            ${isOwner ? `<button onclick="openHppForProduct('${jsStr(p.id)}', 'hot')" class="w-8 h-8 rounded-lg bg-teal-50 text-sidebar hover:bg-sidebar hover:text-white transition" title="Atur HPP &amp; Harga dari Kalkulator HPP"><i class="fas fa-calculator text-xs"></i></button>` : ''}
+                            <button onclick="openProductModal('${jsStr(p.id)}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition" title="Edit Produk"><i class="fas fa-pen text-xs"></i></button>
+                            <button onclick="deleteProductItem('${jsStr(p.id)}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-500 hover:bg-red-500 hover:text-white transition" title="Hapus Produk"><i class="fas fa-trash-alt text-xs"></i></button>
                         </div>
                     </td>
                 </tr>`;
@@ -4909,18 +4980,18 @@
                     <td class="py-3.5 px-5 text-center whitespace-nowrap">
                         <div class="inline-flex items-center gap-1.5">
                             ${isUnpaid ? `
-                                <button onclick="openSettleUnpaidModal('${escapeHtml(t.id)}')" class="px-2.5 h-8 rounded-lg bg-accent-teal hover:bg-sidebar text-white font-bold text-xs transition flex items-center gap-1 shadow-xs" title="Bayar & Lunasi Pesanan">
+                                <button onclick="openSettleUnpaidModal('${jsStr(t.id)}')" class="px-2.5 h-8 rounded-lg bg-accent-teal hover:bg-sidebar text-white font-bold text-xs transition flex items-center gap-1 shadow-xs" title="Bayar & Lunasi Pesanan">
                                     <i class="fas fa-wallet text-[11px]"></i> Bayar
                                 </button>
                             ` : ''}
-                            <button onclick="reprintReceipt('${escapeHtml(t.id)}')" class="w-8 h-8 rounded-lg bg-teal-50 text-sidebar hover:bg-sidebar hover:text-white transition" title="${isUnpaid ? 'Lihat / Cetak Tagihan' : 'Lihat / Cetak Struk'}">
+                            <button onclick="reprintReceipt('${jsStr(t.id)}')" class="w-8 h-8 rounded-lg bg-teal-50 text-sidebar hover:bg-sidebar hover:text-white transition" title="${isUnpaid ? 'Lihat / Cetak Tagihan' : 'Lihat / Cetak Struk'}">
                                 <i class="fas fa-receipt text-xs"></i>
                             </button>
                             ${!isCancelled ? `
-                                <button onclick="openEditTrxModal('${escapeHtml(t.id)}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition" title="Edit Pesanan">
+                                <button onclick="openEditTrxModal('${jsStr(t.id)}')" class="w-8 h-8 rounded-lg bg-blue-50 text-blue-600 hover:bg-blue-600 hover:text-white transition" title="Edit Pesanan">
                                     <i class="fas fa-pen text-xs"></i>
                                 </button>
-                                <button onclick="openCancelTrxModal('${escapeHtml(t.id)}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-500 hover:bg-red-500 hover:text-white transition" title="Batalkan Pesanan">
+                                <button onclick="openCancelTrxModal('${jsStr(t.id)}')" class="w-8 h-8 rounded-lg bg-red-50 text-red-500 hover:bg-red-500 hover:text-white transition" title="Batalkan Pesanan">
                                     <i class="fas fa-ban text-xs"></i>
                                 </button>
                             ` : ''}
@@ -5749,7 +5820,7 @@
                 .reduce((sum, mc) => sum + (Number(mc.amount) || 0), 0);
 
             const todayCashSales = state.transactions
-                .filter(t => isCompletedTrx(t) && t.method === 'Cash' && toLocalDateStr(t.date) === todayStr)
+                .filter(t => isCompletedTrx(t) && t.method === 'Cash' && toLocalDateStr(t.paidAt || t.date) === todayStr)
                 .reduce((sum, t) => sum + (Number(t.total) || 0), 0);
 
             const todayDrawerEstimate = todayModalTotal + todayCashSales;
@@ -6222,6 +6293,8 @@
         }
 
         initApp();
+        // Tunggu Chart.js (defer) selesai dimuat
+        if (isOnline()) document.addEventListener('DOMContentLoaded', restoreSession);
     </script>
 </body>
 </html>
